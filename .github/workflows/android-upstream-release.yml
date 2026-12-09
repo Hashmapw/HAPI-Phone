@@ -231,8 +231,7 @@ jobs:
               env:
                   GH_TOKEN: ${{ github.token }}
               run: |
-                  # -E: the ERR trap below must also fire for failures inside functions.
-                  set -eEuo pipefail
+                  set -euo pipefail
                   code=$(jq -r .version_code release-artifacts/build-info.json)
                   short="${SOURCE_COMMIT:0:8}"
                   notes="$RUNNER_TEMP/release-notes.md"
@@ -267,12 +266,29 @@ jobs:
                   # Draft first, so a failed upload never leaves a half-published release.
                   # The tag should point at the upstream source commit; if GitHub refuses that
                   # commit here, fall back to this workflow's commit (build-info.json keeps the source).
-                  rid=$(create_draft "$SOURCE_COMMIT" || create_draft "$GITHUB_SHA")
-                  trap 'echo "::error::Publishing failed; deleting draft release $rid"; gh api -X DELETE "$api/$rid" --silent || true' ERR
+                  # Capture each attempt separately because gh can print an error body to stdout.
+                  if ! rid=$(create_draft "$SOURCE_COMMIT"); then
+                      echo "::warning::Could not create a draft for $SOURCE_COMMIT; using $GITHUB_SHA instead"
+                      rid=$(create_draft "$GITHUB_SHA")
+                  fi
+                  if [[ ! "$rid" =~ ^[1-9][0-9]*$ ]]; then
+                      echo "::error::GitHub did not return a numeric draft release ID"
+                      exit 1
+                  fi
+                  cleanup_draft() {
+                      local is_draft
+                      if ! is_draft=$(gh api "$api/$rid" --jq .draft); then
+                          echo "::warning::Could not check whether release $rid is still a draft"
+                      elif [[ "$is_draft" == true ]]; then
+                          echo "::warning::Publishing failed; deleting draft release $rid"
+                          gh api -X DELETE "$api/$rid" --silent || echo "::warning::Could not delete draft release $rid"
+                      fi
+                  }
+                  trap cleanup_draft EXIT
                   for f in release-artifacts/*; do
                       status=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
                           -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
-                          --data-binary @"$f" "https://uploads.github.com/$api/$rid/assets?name=$(basename "$f")" || true)
+                          --data-binary @"$f" "https://uploads.github.com/$api/$rid/assets?name=$(basename "$f")")
                       echo "uploaded $(basename "$f"): HTTP $status"
                       [ "$status" = 201 ]
                   done
@@ -282,5 +298,5 @@ jobs:
                       publish
                   fi
                   # Published: from here on a failure must not delete the release.
-                  trap - ERR
+                  trap - EXIT
                   gh api "$api/$rid" --jq '"Published \(.html_url) -> \(.tag_name)"' || true
